@@ -55,7 +55,8 @@ impl Shared {
             url: Mutex::new(url),
             restart: AtomicBool::new(false),
             paused: AtomicBool::new(false),
-            muted: AtomicBool::new(false),
+            // Every launch starts muted; the user unmutes from the player bar (or M).
+            muted: AtomicBool::new(true),
             volume: AtomicU32::new(1.0f32.to_bits()),
         }
     }

@@ -2,15 +2,16 @@
 
 A lightweight and intuitive tool that allows you to watch streams with ultra-low latency (**< 100ms**).
 
-The application allows you to watch the video stream in a clean, borderless window on Windows (10/11) systems with an optional feature to "attach" it directly to other applications like Discord, or display it in a dedicated app mode on Linux systems. The video stream is fetched directly from a streamer using OBS and the WHIP (WebRTC) / HLS protocol.
+The application allows you to watch the video stream in a clean window on Windows (10/11) systems with an optional feature to "attach" it directly to other applications like Discord, or display it in a dedicated app mode on Linux systems. The video stream is fetched directly from a streamer using OBS and the WHIP (WebRTC) / HLS protocol.
 
 ---
 
 ## ✨ Key Features
 - **Ultra-low latency** (<100ms) thanks to modern protocol support.
-- **Windows**: A borderless, floating window with an optional intelligent overlay mode that can attach directly to other applications like Discord.
+- **Windows**: A native player with no browser engine inside: WebRTC, hardware H.264 decoding on the GPU and Opus audio, in a single `.exe` with no dependencies. Plays in a normal window or as an overlay attached directly to Discord.
+- **Light on resources**: around 25 MB of RAM and a fraction of the CPU of the previous browser-based (WebView2) Windows build.
 - **Linux**: A dedicated app mode (`--app`) powered by the Chromium engine (clean window, no browser interface).
-- **Optimized interface**: Isolated browser profiles and a built-in "click-shield" to prevent accidental video pausing.
+- **Optimized interface**: player controls (pause, mute, volume, fullscreen), a settings menu with presets, a tray icon and global hotkeys on Windows; isolated browser profiles and a built-in "click-shield" on Linux.
 
 ---
 
@@ -26,11 +27,13 @@ The application relies on a direct connection (P2P / self-hosted) between the st
 1. Download the latest `.exe` version from the **[Releases](../../releases)** tab.
 2. Run the downloaded `WhipCast-...-Windows-x64.exe` file.
 3. Open the Discord application.
-4. Hover over the top-left corner of the stream overlay to reveal the hamburger menu (≡) and click it to open settings.
+4. Move the mouse over the stream to reveal the hamburger menu (≡) in its top-left corner and click it (or right-click anywhere on the video) to open settings.
 5. Paste the link received from the streamer into the **Stream URL** field and click **Save and restart stream**.
 6. When the streamer starts broadcasting, the video will automatically appear on your Discord!
 
 > **Note:** On the first launch, the Windows SmartScreen filter might block the application. You need to click *"More info"* -> *"Run anyway"*.
+
+> The stream always starts **muted**; unmute it from the player bar at the bottom (or press `M`).
 
 ### 🐧 Linux
 
@@ -54,13 +57,18 @@ The Linux version runs as a standalone, minimalist web application using the Chr
 ### Windows (In-App Menu)
 - **Stream URL** - The network address of the stream.
 - **Attach to window** - Toggle attaching the overlay to the Discord window.
-- **Toggle Stream Key** - Keyboard shortcut to instantly show/hide the overlay (default `F9`).
+- **Toggle Stream Key** - Keyboard shortcut to instantly show/hide the overlay (default `F7+F8`).
 - **Toggle Mode Key** - Keyboard shortcut to switch between window sizes/modes (default `F8+F9`).
 - **Offset X / Offset Y** - Precise image offset from the left/top edge of the Discord window.
 - **Margin Right / Margin Bottom** - Margins that determine the video size.
 - **Presets 1 / 2 / 3** - Buttons for quickly switching between saved settings profiles.
 
 *After clicking the **Save and restart stream** button, the overlay will automatically restart with the new parameters.*
+
+**Player and shortcuts (Windows):**
+- The bar at the bottom (shown when you move the mouse): pause, mute, volume, fullscreen.
+- `Space` pause, `M` mute, `F11` or double-click fullscreen, `Esc` close the menu / leave fullscreen.
+- **Tray icon** (next to the clock): left click opens the settings; right click offers *Show stream*, *Attach to Discord* and *Exit WhipCast*. It is always available, even when the overlay is hidden or Discord is minimized.
 
 ### Linux (Technical Details and CLI)
 The Linux version features several advanced mechanisms under the hood:
