@@ -1,0 +1,2 @@
+// Embedded resources: the app icon (ordinal 1), used for the .exe and the window.
+1 ICON "../assets/icon.ico"
