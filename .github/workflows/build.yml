@@ -8,6 +8,11 @@ on:
         description: 'Numer wersji (np. v1.0.0)'
         required: true
         default: 'v1.0.0'
+  # Pull requests touching the native app only build and check it; nothing is released.
+  pull_request:
+    paths:
+      - 'whipcast-rs/**'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: write
@@ -16,32 +21,75 @@ jobs:
   build-windows:
     name: Build Windows EXE
     runs-on: windows-latest
-    
+
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
-        
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v6
+
+      # The native app builds with the GNU toolchain: MinGW-w64 (UCRT) supplies gcc for the C/C++
+      # codecs, cmake for libopus and windres for the icon resource.
+      - name: Setup MinGW-w64 (UCRT64)
+        id: msys2
+        uses: msys2/setup-msys2@v2
         with:
-          dotnet-version: '9.0.x'
-          
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-binutils
+
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> $env:GITHUB_PATH
+
+      - name: Setup Rust (GNU toolchain)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -Vv
+          gcc --version
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: whipcast-rs
+
       - name: Get tag version
         id: get_version
         shell: pwsh
         run: |
-          # Extract the version number without the 'v' prefix
+          # Extract the version number without the 'v' prefix (a dev label on pull requests)
           $tag = "${{ github.event.inputs.version }}"
+          if (-not $tag) { $tag = "v0.0.0-ci" }
           $version = $tag.TrimStart('v')
           echo "VERSION=$version" >> $env:GITHUB_OUTPUT
-          
-      - name: Build with dotnet publish
+
+      - name: Build with cargo
+        shell: pwsh
         run: |
-          cd WhipCast
-          dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
-          Move-Item "bin\Release\net9.0-windows\win-x64\publish\WhipCast.exe" "..\WhipCast-${{ steps.get_version.outputs.VERSION }}-Windows-x64.exe"
+          cd whipcast-rs
+          cargo build --release --locked
+          Copy-Item "target\release\whipcast.exe" "..\WhipCast-${{ steps.get_version.outputs.VERSION }}-Windows-x64.exe"
+
+      # The .exe must run on a clean Windows: only system DLLs, nothing from MinGW.
+      - name: Check DLL dependencies
+        shell: pwsh
+        run: |
+          $dlls = objdump -p "WhipCast-${{ steps.get_version.outputs.VERSION }}-Windows-x64.exe" | Select-String "DLL Name" | ForEach-Object { $_.Line.Trim() }
+          $dlls
+          $bad = $dlls | Select-String -Pattern 'libstdc\+\+|libgcc|libwinpthread|libopus|libssp'
+          if ($bad) { Write-Error "Non-system DLL dependencies: $bad"; exit 1 }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhipCast-Windows-x64
+          path: WhipCast-${{ steps.get_version.outputs.VERSION }}-Windows-x64.exe
 
       - name: Create Release
+        if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.version }}
@@ -56,6 +104,7 @@ jobs:
 
   build-linux:
     name: Build Linux Binary
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     env:
       PYTHONUTF8: 1

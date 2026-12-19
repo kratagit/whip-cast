@@ -1,0 +1,4 @@
+# Self-contained Windows build: link the MinGW runtime (libgcc, libstdc++ for the C++ OpenH264
+# codec, winpthread) statically, so the .exe runs on machines without MinGW installed.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static", "-C", "link-arg=-static-libstdc++", "-C", "link-arg=-static-libgcc"]

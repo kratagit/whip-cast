@@ -5,58 +5,52 @@ Guidance for Claude Code when working in this repository.
 ## What this is
 
 WhipCast is a low-latency stream viewer. The streamer publishes via WHIP/WebRTC
-(typically MediaMTX); WhipCast just wraps the server's own WHEP player page in a
-clean, chrome-less window.
+(typically MediaMTX); viewers watch over WHEP.
 
 There is **no shared code between platforms** — two independent implementations:
 
 | Platform | Entry point | Stack |
 |---|---|---|
-| Windows | `WhipCast/` (`.NET 9`, `net9.0-windows`) | WinForms + WebView2 |
+| Windows | `whipcast-rs/` (Rust, edition 2024) | Native: str0m WebRTC, Media Foundation H.264 on the GPU, D3D11, egui overlay, Opus via cpal |
 | Linux | `embed_linux.py` (single file) | Python, shells out to a Chromium browser in `--app` mode |
 
-The Linux side does not import anything from `WhipCast/`, and vice versa. A change
-on one side is almost never mirrored automatically on the other.
+The Windows app used to be a C# WinForms + WebView2 wrapper around the server's player page
+(`WhipCast/`, removed; it is in git history). `whipcast-rs` replaces it with the same
+features, menu, config file and run modes, without a browser engine (~25 MB RAM instead of
+~130 MB). The Linux side does not import anything from `whipcast-rs/`, and vice versa.
 
 ## Build & run
 
 No test suite exists.
 
-SDKs **8.0.424** and **9.0.317** are installed and `dotnet` is on `PATH`
-(`C:\Program Files\dotnet`). The project targets `net9.0-windows`, so SDK 9 is the one
-that matters. If a long-lived shell reports `dotnet` as unknown, it inherited a stale
-environment block from before the SDK install — open a new shell, or fall back to
-`& "$env:ProgramFiles\dotnet\dotnet.exe" …`.
-
-A clean `Release` build emits **0 errors and 1 warning**, and that one warning is
-`MSB3277` about a `WindowsBase` version conflict, coming from the WPF assembly the
-WebView2 package ships and this WinForms app never loads. It is not suppressed,
-because it is a real MSBuild diagnostic rather than something the code can fix.
-
-**The compiler warning count is 0 — keep it there.** `<Nullable>enable</Nullable>` is
-on and the code is now annotated for it, so any `CS86xx` that appears is a genuine new
-nullability hole, not inherited noise. In particular: event handlers take `object?
-sender` to match the delegate, events are declared `EventHandler?`, `overlayForm` is
-`OverlayForm?`, and `ParseConfigElement` assigns a string field only when the JSON
-actually carries text.
-
-Releases are produced by [`.github/workflows/build.yml`](.github/workflows/build.yml)
-(manual `workflow_dispatch`, takes a `vX.Y.Z` version input, builds both targets and
-attaches them to a GitHub Release).
+The Windows app builds with the **GNU toolchain** (`stable-x86_64-pc-windows-gnu`) and
+MinGW-w64 (UCRT) on `PATH`: gcc compiles OpenH264 (C++) and libopus (C, via cmake), windres
+embeds the icon. Locally that is WinLibs; in CI it is MSYS2's UCRT64.
 
 ```bash
-dotnet build WhipCast/WhipCast.csproj -c Release
+cd whipcast-rs
+cargo build --release          # target/release/whipcast.exe
 ```
 
-```bash
-dotnet run --project WhipCast/WhipCast.csproj
-```
+A release build takes a few minutes (`lto = true`, `codegen-units = 1`). The build emits
+**no compiler warnings — keep it that way.**
 
-Release build as CI does it (self-contained single-file exe):
+The `.exe` must run on a clean Windows with **no DLLs beyond the system's**. Two things make
+that so, and both matter:
 
-```bash
-dotnet publish WhipCast/WhipCast.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
-```
+- `whipcast-rs/.cargo/config.toml` links the MinGW C runtime statically (`crt-static`,
+  `-static`).
+- `whipcast-rs/build.rs` copies MinGW's static `libstdc++.a` into a directory searched first:
+  OpenH264 asks for `-lstdc++`, which rustc otherwise links dynamically against
+  `libstdc++-6.dll`. (`CXXSTDLIB_STATIC` does not work: it clashes with the link modifiers
+  OpenH264's build already sets.)
+
+Check with `objdump -p target/release/whipcast.exe | grep "DLL Name"`; CI fails the build if
+`libstdc++`/`libgcc`/`libwinpthread` show up.
+
+Releases are produced by [`.github/workflows/build.yml`](.github/workflows/build.yml):
+`workflow_dispatch` with a `vX.Y.Z` input builds both targets and attaches them to a GitHub
+Release. Pull requests touching `whipcast-rs/` only build and check the Windows `.exe`.
 
 Linux:
 
@@ -67,124 +61,87 @@ python embed_linux.py http://192.168.x.x:8889/stream 1280 720
 `embed_linux.py` imports nothing outside the standard library, so `requirements.txt`
 carries only PyInstaller, needed to produce the Linux binary in CI.
 
-## Windows architecture
+## Windows architecture (`whipcast-rs/src`)
 
-`Program.cs` → single-instance `Global\` mutex → `Application.Run(new AppContext())`.
+Threads: **network** (WHEP + str0m) → **decoder** → **UI** (winit event loop), and network →
+**audio**; plus a **hotkeys** thread that owns the keyboard hook and the tray icon.
 
-- **`AppContext.cs`** — the orchestrator. Owns the config, both global hotkeys, the
-  overlay form, and a `Timer` ticking at the *fastest monitor's refresh interval*
-  (`WindowManager.GetFastestMonitorRefreshRate()`), which is what keeps the attached
-  overlay glued to the Discord window without visible lag.
-- **`OverlayForm.cs`** — a `Form` hosting a single `WebView2`. All UI lives in HTML.
-- **`WindowManager.cs`** — nothing but P/Invoke declarations plus `FindTargetWindow()`.
-- **`Config.cs`** — `AppConfig` POCO + JSON load/save. Both `Load` and `Save` swallow
-  all exceptions and fall back to defaults.
-- **`GlobalHotkey.cs`** — low-level keyboard hook (`WH_KEYBOARD_LL`). Two separate
-  instances are created: one for stream visibility, one for mode toggle.
-
-That is the whole Windows codebase — five files. There is no WinForms-drawn settings
-UI; all of it lives in `menu.html`.
+- **`main.rs`** — the orchestrator, the port of `AppContext.cs`: owns the config, the window,
+  the renderer and the egui overlay; creates the window per run mode (`start_cycle`), runs
+  the attached-mode tracking tick, handles hotkeys, tray commands and menu actions.
+- **`whep.rs`** — WHEP client: one HTTP POST with the SDP offer (H.264 + Opus, receive-only),
+  then a sans-IO str0m loop on a UDP socket with an 8 MiB receive buffer (the Windows default
+  of 64 KiB drops packets of every 1080p keyframe). `Shared` holds the cross-thread state:
+  stream state (connecting / live / offline), URL and restart request, pause, mute, volume.
+  A 404 from the server means nobody is publishing → offline.
+- **`hw.rs`** — Media Foundation's H.264 decoder bound to a shared D3D11 device (DXVA,
+  low-latency mode); decoded NV12 is copied GPU-side into one texture and drawn by the D3D11
+  renderer (flip-model swap chain, max frame latency 1). The picture never touches the CPU.
+- **`hw_ui.rs`** — paints egui meshes with D3D11. **`hw_blur.rs`** — frosted glass behind the
+  menu and the hamburger (copy back buffer → 4× downsample → separable Gaussian → paste into
+  the glass rects), the native take on the CSS `backdrop-filter`.
+- **`decode.rs`** / **`render.rs`** — software fallback: OpenH264 (with error concealment via
+  its raw API) drawn with wgpu. Used when hardware decoding is unavailable or with
+  `WHIPCAST_SOFTWARE=1`; it has **no overlay UI**.
+- **`audio.rs`** — Opus (libopus, FEC/PLC on gaps) → cpal/WASAPI, 48 kHz stereo, jitter
+  buffer that starts at 40 ms and drops back to it past 120 ms.
+- **`ui.rs`** — the overlay, rebuilt 1:1 from the old `menu.html`: hamburger + sliding
+  sidebar (stream URL, attach toggle, hotkeys, offsets/margins, presets, config copy /
+  Explorer, Save and Restart, Exit), status line under the logo, player bar (pause, mute,
+  volume, fullscreen), Connecting / Offline screens. Colors and sizes follow the old CSS.
+- **`config.rs`** — `%APPDATA%\whip-cast\config.json`, same keys and defaults as the C# app;
+  keys it does not know survive a save.
+- **`win.rs`** — Win32: single-instance mutex, finding Discord, owner/tool-window/fullscreen
+  tricks, dark title bar, the low-level keyboard hook and the tray icon.
 
 ### The two run modes
 
-`AppConfig.ATTACH_TO_WINDOW` selects between them, and they behave very differently:
+`ATTACH_TO_WINDOW` selects between them:
 
-- **Standalone (`false`)** — an ordinary sizable 1280×720 window, in the taskbar, with
-  the app icon and immersive dark title bar.
-- **Attached (`true`)** — a borderless `WS_EX_TOOLWINDOW` form *owned* by the Discord
-  hwnd (`Show(new WindowWrapper(targetHwnd))`), hidden from the taskbar, and
-  repositioned on every timer tick to `discordRect + OFFSET_* - MARGIN_*`.
-  `FindTargetWindow()` locates Discord by enumerating visible windows whose title is
-  `"Discord"` or ends with `" - Discord"`, and requires width > 200 px to skip Discord's
-  transient mini-windows.
+- **Standalone (`false`, the default)** — a normal 1280×720 window, centred, in the taskbar,
+  with the app icon and an immersive dark title bar. Title `WhipCast - <url>`.
+- **Attached (`true`)** — a borderless window **owned** by Discord's hwnd
+  (`with_owner_window`), marked `WS_EX_TOOLWINDOW`, positioned on every tick at
+  `discordRect + OFFSET_* - MARGIN_*` (at least 100×100). Discord is found by enumerating
+  visible windows titled `"Discord"` or ending in `" - Discord"`, wider than 200 px.
 
-**The repositioning tick is dirty-checked** against `lastX/lastY/lastW/lastH`: it calls
-`SetWindowPos` only when Discord's rect actually differs from the cached one. So any
-code that moves or resizes the overlay behind the timer's back — fullscreen being the
-obvious case — **must reset that cache to `-1`**, or the timer will see an unchanged
-Discord rect, skip the update, and leave the window wherever it was put.
+Gotchas carried over from the C# app, all still true:
 
-**Standalone is the default for fresh installs** — `AppConfig.ATTACH_TO_WINDOW` defaults
-to `false`, so a user with no `config.json` yet gets a normal window rather than an
-overlay glued to Discord. This is only a default: once a config file exists, the saved
-value wins on every launch. Users switch modes with the menu toggle or the mode hotkey
-(default `F8+F9`), and both persist the choice.
+- **The tracking tick runs at the fastest monitor's refresh interval** and is dirty-checked
+  against the last Discord rect. Anything that moves the overlay behind its back (leaving
+  fullscreen, showing it again) **must reset `last_discord_rect` to `None`**.
+- **Changing the mode rebuilds the window** (`recreate` → `start_cycle` on the next tick);
+  never mutate a window into the other mode. The stream keeps playing across rebuilds.
+- In attached mode `start_cycle` may create no window (Discord missing, minimized or hidden
+  to the tray); the tick retries. Minimized Discord hides owned windows by itself; hidden to
+  the tray it does not, so the tick hides ours.
+- Attached fullscreen detaches the owner (`GWL_HWNDPARENT` = 0) and covers Discord's monitor
+  topmost; leaving it re-owns and un-topmosts.
 
-### Mode switching requires a new form
+Pitfalls specific to the Rust port:
 
-`OverlayForm.CreateParams` reads `currentConfig.ATTACH_TO_WINDOW` to decide on
-`WS_EX_TOOLWINDOW`, and extended styles are fixed at window-creation time. So switching
-modes means **disposing and recreating** the form — that is what `StartStreamCycle()`
-does. Do not try to mutate an existing form into the other mode.
-
-### Restart flow
-
-Never restart from inside an event handler (you would be disposing the form that is
-currently dispatching). Instead:
-
-1. Handler sets `restartRequested = true` (`TriggerRestart`).
-2. `LoopTimer_Tick` notices it and calls `StartStreamCycle()`.
-3. `StartStreamCycle` sets `overlayForm.IsRestarting = true` before `Close()`, so
-   `OnFormClosing` does not mistake the teardown for a user-initiated exit and fire
-   `RequestExit`.
-
-`StartStreamCycle` may legitimately return without creating a form (Discord not found,
-or minimized/hidden) — the timer retries on later ticks.
-
-### C# ↔ HTML bridge
-
-`WhipCast/menu.html` is an **embedded resource** (`LogicalName="WhipCast.menu.html"`,
-see the `.csproj`), read at runtime, with `__STREAM_URL__` replaced by string
-substitution and handed to `NavigateToString`. It is *not* loaded from disk — editing
-it requires a rebuild.
-
-The page contains three layers: an `<iframe>` with the actual stream, an invisible
-"click-shield" (`height: calc(100% - 52px)`) that blocks accidental pause clicks while
-leaving the player's bottom control bar usable, and the settings menu overlay.
-
-Messages **HTML → C#** (`window.chrome.webview.postMessage`), handled in
-`CoreWebView2_WebMessageReceived`:
-
-| Message | Effect |
-|---|---|
-| `{type:'REQUEST_CONFIG'}` | C# replies with `{type:'LOAD_CONFIG', config}` |
-| `{type:'SAVE_AND_RESTART', config}` | parse → save → restart |
-| `{type:'SAVE_PRESET', presetId, config}` | write one of presets `"1"`/`"2"`/`"3"` |
-| `{type:'LOAD_PRESET', presetId}` | apply preset → save → restart |
-| `{type:'COPY_CONFIG'}` | put the serialized config on the clipboard |
-| `{type:'OPEN_CONFIG_FOLDER'}` | select `config.json` in Explorer |
-| `{type:'EXIT_APP'}` | quit |
-| `'FS_ON'` / `'FS_OFF'` (raw strings, not JSON) | fullscreen enter/leave |
-
-C# → HTML replies are `{type:'LOAD_CONFIG', config}` and `{type:'STATUS_MSG', text,
-isError}`, both delivered on the `window.chrome.webview` message listener. Note the
-page *also* listens on plain `window` for `{type:'STATUS'}` — that one is the stream
-state coming up from the iframe and is unrelated, which is why the C# toast is called
-`STATUS_MSG`.
-
-**Clipboard and Explorer access live in C#, not in the page.** `menu.html` is handed to
-`NavigateToString`, so it is not a secure context: `navigator.clipboard` is unavailable
-and there is no file system access.
-
-Fullscreen is handled differently per mode: standalone borderless-maximizes the form;
-attached mode detaches the owner (`SetWindowLongPtr(GWL_HWNDPARENT, 0)`) and topmosts
-the window over Discord's monitor, then re-parents on exit.
-
-A script injected via `AddScriptToExecuteOnDocumentCreatedAsync` runs *inside the
-iframe*, watches the DOM for the server's error text ("stream not found", "peer
-connection closed", …) and for a `<video>` reaching `playing`, and reports
-`connecting` / `live` / `offline` up to the parent page, which swaps the overlay
-screens. Server-side wording changes will silently break offline detection.
+- **winit rewrites the extended window style when it shows a window**, so
+  `WS_EX_TOOLWINDOW` is applied after `set_visible(true)`.
+- **Each new window gets a fresh `egui::Context`.** egui uploads its font atlas once per
+  context; a new renderer starts without textures, so reusing the context leaves the overlay
+  undrawn (only its blur shows).
+- **Windows does not run the low-level keyboard hook for input aimed at our own window.**
+  `win::feed_key` therefore also takes the window's key events; a window event for a key the
+  hook already saw is skipped, and a repeated "down" for a held key is ignored (winit reports
+  some presses twice). Hotkey strings are `+`-joined .NET `Keys` names (`f7+f8`, `ctrl+…`).
+- The keyboard hook and the tray icon live on their own thread with its own message loop.
+- The same single-instance mutex as the C# build (`Global\whip-cast_SingleInstance_Mutex`);
+  `WHIPCAST_DEV_INSTANCE=1` uses a separate one, to test next to a running copy.
+- Every launch starts **muted**.
 
 ### Adding a config field
 
-A new setting must be touched in **four** places or it will silently not round-trip:
+Touch it in three places or it will silently not round-trip:
 
-1. `Config.cs` — property on `AppConfig` (or `Preset`).
-2. `OverlayForm.ParseConfigElement` — explicit `TryGetProperty` read; fields missing
-   here are dropped on every save.
-3. `menu.html` `populateForm()` — config → DOM.
-4. `menu.html` `gatherForm()` — DOM → config.
+1. `config.rs` — field on `Config` (or `Placement`), plus `Store::load` and `Store::to_json`.
+2. `ui.rs` — the `Form` field, `Form::from` (config → form) and `Form::to_config`
+   (form → config).
+3. Wherever the app reads it (`main.rs`).
 
 ## Config file locations
 
@@ -193,15 +150,16 @@ A new setting must be touched in **four** places or it will silently not round-t
   match the path claimed in the README (`~/.config/whip-cast`), and the two platforms
   use different config schemas (`STREAM_URL` is the only shared key).
 
-WebView2 keeps its profile in `%APPDATA%\whip-cast\WebView2Data`; the Linux side
-creates its own isolated Chromium profile so the user's extensions cannot break the
-player.
+The Linux side creates its own isolated Chromium profile so the user's extensions cannot
+break the player.
 
 ## Gotchas
 
 - Default `STREAM_URL` is a hard-coded LAN address (`http://192.168.8.122:8889/stream`)
-  in both `Config.cs` and `embed_linux.py`.
+  in both `whipcast-rs/src/config.rs` and `embed_linux.py`.
 - Config defaults for `OFFSET_*` / `MARGIN_*` are tuned for Discord's chrome and are
   meaningless in standalone mode.
+- MediaMTX advertises `127.0.0.1` among its ICE candidates; sends to it fail from a socket
+  bound to the LAN address and are ignored.
 - `.gitignore` ignores `TODO*`.
 - Commit history and code comments are English; CI workflow input descriptions are Polish.
